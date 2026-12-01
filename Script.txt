@@ -1,0 +1,1551 @@
+###################################################################################################
+# Annotated comparative population genomic analysis scripts
+# Dasypoda hirtipes (DH) and Halictus scabiosae (HS)
+# This is a mixed shell, Python and R command archive, not one executable R file.
+# Run each block with its indicated interpreter, independently for each species.
+###################################################################################################
+
+###################################################################################################
+# SECTION: Quality filtering and adapter trimming (Illumina)
+# Purpose:
+#   Remove adapter contamination and low-quality bases from paired-end reads prior to mapping.
+#   Process files in a loop to generate cleaned paired-end FASTQ files.
+# Inputs:
+#   - Raw Illumina paired-end FASTQ files (R1/R2).
+#   - Adapter reference FASTA (e.g., Nextera adapters).
+# Outputs:
+#   - Cleaned paired-end FASTQ files (R1/R2).
+#   - Trimming statistics file (trimstats.txt).
+# Key tools:
+#   - BBMap: bbduk.sh
+###################################################################################################
+
+##############Quality filtering and adapter trimming
+bash
+########bbmap bbduk for quality filtering and adapter trimming############
+# Loop over each R1 fastq file in the specified directory
+for i in `ls -1 /home/sequences/*_L004_R1_001.fastq.gz`; \
+do
+    # Extract the directory name from the file path of each file
+    dname=$(dirname ${i})
+    # Extract the base name of the file, removing the suffix "_L004_R1_001.fastq.gz"
+    name=$(basename ${i} _L004_R1_001.fastq.gz)
+    
+    # Run bbduk for quality filtering and adapter trimming
+    /home/bbmap/bbduk.sh \
+        in1=${dname}/${name}_L004_R1_001.fastq.gz \         # Specify the input file for R1 (forward reads)
+        in2=${dname}/${name}_L004_R2_001.fastq.gz \         # Specify the input file for R2 (reverse reads)
+        out1=/scratch/clean/${name}_clean_L004_R1_001.fastq.gz \ # Output for cleaned R1 reads
+        out2=/scratch/clean/${name}_clean_L004_R2_001.fastq.gz \ # Output for cleaned R2 reads
+        ref=/home/bbmap/resources/adapters.fa \ # Reference file for adapter sequences (e.g., Nextera adapters)
+        ktrim=r \                   # Trim adapters from the right end of reads
+        k=17 \                      # Use a k-mer length of 17 for adapter detection
+        mink=8 \                    # Minimum k-mer length of 8 for matching
+        hdist=1 \                   # Allow up to 1 mismatch in k-mer matching
+        tpe \                       # Trim paired-end reads together (ensure sync between R1 and R2)
+        tbo \                       # Trim adapters based on both ends of the reads
+        qtrim=rl \                  # Quality trimming from both ends of the reads
+        trimq=10 \                  # Quality threshold of 10 for trimming bases
+        ordered=t \                 # Process reads in an ordered manner (keeps read pairs in sync)
+        threads=112 \               # Use 112 threads for parallel processing
+        stats=trimstats.txt ;       # Output trimming statistics to trimstats.txt
+    
+done
+
+###################################################################################################
+# SECTION: Read mapping and SNP calling preparation
+# Purpose:
+#   Map cleaned reads to the reference genome, sort/index BAMs, remove PCR duplicates.
+#   Produce deduplicated BAMs suitable for multisample variant calling.
+# Inputs:
+#   - Cleaned paired-end FASTQ files (R1/R2).
+#   - Reference genome FASTA (indexed for bwa-mem2).
+# Outputs:
+#   - Aligned BAM files (unsorted).
+#   - Sorted and indexed BAM files.
+#   - Deduplicated BAM files (+ indices).
+# Key tools:
+#   - bwa-mem2
+#   - samtools
+#   - GATK MarkDuplicates
+###################################################################################################
+
+#####################Mapping and snp calling
+
+bash
+##### Make directories for SNP calling #####
+mkdir bam  # Create directories for BAM files
+
+##### Specify genome file location #####
+genome=/scratch/genome/genomic.fna.gz  # Set path to reference genome
+
+##### Index the genome with BWA #####
+bwa-mem2 index $genome  # Index the genome file for alignment using bwa-mem2
+
+##### Run a loop to map, index, and remove PCR duplicates #####
+# Loop over each R1 clean fastq file
+for i in `ls -1 /scratch/clean/*_clean_L004_R1_001.fastq.gz`
+do
+    # Get directory and base name of each input file
+    dname=$(dirname ${i})
+    name=$(basename ${i} _clean_L004_R1_001.fastq.gz)
+    echo "Processing sample: $name"  # Display the name of the sample being processed
+   
+    # Define input files for R1 and R2 reads
+    in1=${dname}/${name}_clean_L004_R1_001.fastq.gz
+    in2=${dname}/${name}_clean_L004_R2_001.fastq.gz
+    
+    # Define paths for BAM, sorted BAM, and remove duplicates BAM files
+    bam=/scratch/bam/${name}.aligned.bam
+    sorted_bam=/scratch/bam/${name}.aligned.sorted.bam
+    rmd_bam=/scratch/bam/${name}.rmd.bam
+          
+    # Step 1: Align reads to the reference genome
+    bwa-mem2 mem -t 112 $genome $in1 $in2 | \
+        samtools view -@ 110 -bSu - > $bam  # Convert SAM to BAM on the fly
+
+    # Step 2: Sort the BAM file
+    samtools sort -@ 112 -o $sorted_bam $bam  # Sort BAM file for downstream use
+
+    # Step 3: Index the sorted BAM file
+    samtools index -@ 112 $sorted_bam  # Create index for the sorted BAM
+
+    # Step 4: Remove PCR duplicates using GATK MarkDuplicates
+    /home/Downloads/gatk-4.2.2.0/gatk --java-options "-Xmx100G" MarkDuplicates \
+        I=$sorted_bam \
+        O=$rmd_bam \
+        REMOVE_DUPLICATES=true \
+        M=${name}.duplicates.txt  # Remove duplicates stats
+
+    # Step 5: Index the remove duplicates BAM file
+    samtools index -@ 112 $rmd_bam  # Create index for the deduplicated BAM file
+
+done 
+
+##### Create a list of BAM files for SNP calling #####
+# Move to the directory containing deduplicated BAM files
+cd /scratch/panas/bam/
+# Generate a list of all BAM files, saving it as all_bams.list
+ls *.rmd.bam > all_bams.list
+
+
+###################################################################################################
+# SECTION: Variant calling 
+###################################################################################################
+##############################
+# 3. Variant and invariant site calling (BCFtools)
+##############################
+
+# Extract contig names from reference FASTA
+grep "^>" ${REFERENCE_FASTA} | sed 's/>//g' > genome_contigs.txt
+
+# Generate list of BAM files (ensure correct directory)
+ls ${BAM_DIR}/*.dedup.bam > all_bams.list
+
+# Run mpileup per contig in parallel
+cat genome_contigs.txt | parallel -j 24 '
+  bcftools mpileup \
+    -Ob --threads 2 \
+    -f ${REFERENCE_FASTA} \
+    -b all_bams.list \
+    -r {} \
+    -q 20 -Q 30 -d 250 \
+    -a FORMAT/DP,FORMAT/AD \
+    -o ${BCFTOOLS_WORK_DIR}/raw_mpileup_{}.bcf
+'
+
+# Call variants (including invariant sites) per contig
+cat genome_contigs.txt | parallel -j 24 --delay 0.2 --linebuffer '
+  contig={};
+  bcftools call -m -A -Oz --threads 2 \
+    -o ${BCFTOOLS_CALLS_DIR}/${contig}_raw_calls.vcf.gz \
+    ${BCFTOOLS_WORK_DIR}/raw_mpileup_${contig}.bcf &&
+  tabix -p vcf ${BCFTOOLS_CALLS_DIR}/${contig}_raw_calls.vcf.gz
+'
+
+# Concatenate per-contig VCFs into a single file
+ls ${BCFTOOLS_CALLS_DIR}/*_raw_calls.vcf.gz > vcf_list.txt
+
+bcftools concat -f vcf_list.txt -Oz --threads 8 \
+  -o ${VCF_OUT_DIR}/all_samples_raw_calls.vcf.gz
+
+# Index final VCF
+tabix -p vcf ${VCF_OUT_DIR}/all_samples_raw_calls.vcf.gz
+
+###################################################################################################
+# SECTION: SNP filtering and QC (VCF-level and individual-level)
+# Purpose:
+#   Compress/index the raw VCF.
+#   Apply missingness, allele count/frequency, quality, and depth filters.
+#   Assess potential genotyping error and remove low-quality individuals.
+#   Optional: additional stringent filtering for downstream analyses (diversity/divergence/structure).
+# Inputs:
+#   - Raw multisample VCF (XXcv.vcf).
+#   - VCFtools/BCFtools/tabix-compatible environment.
+# Outputs:
+#   - Filtered VCF(s) for downstream analyses (e.g., raw.g5mac3*, DP5g95maf05q30*).
+#   - Error summaries (errorcount).
+#   - Lists of individuals removed (e.g., lowDP.indv).
+# Key tools:
+#   - bgzip
+#   - tabix
+#   - VCFtools
+#   - ErrorCount.sh
+###################################################################################################
+
+##################SNP filtering
+
+#### Zip and Index VCF Files ####
+bgzip -c XXcv.vcf > XXcv.vcf.gz            # Compress the VCF file with bgzip
+tabix -p vcf XXcv.vcf.gz                   # Index the compressed VCF file for fast access
+
+
+######## VCF Filtering with VCFtools ########
+vcftools --gzvcf XXcv.vcf.gz --max-missing 0.5 --mac 3 --minQ 30 \
+    --recode --recode-INFO-all --out raw.g5mac3
+
+vcftools --gzvcf raw.g5mac3.vcf.gz --minDP 3 \
+    --recode --recode-INFO-all --out raw.g5mac3dp3
+# Parameters:
+# --max-missing 0.5: Filter SNPs called in less than 50% of individuals
+# --mac 3: Retain SNPs with a minimum minor allele count of 3
+# --minQ 30: Minimum quality threshold of 30 for including variants
+# --minDP 3: Minimum depth per site of 3 for each SNP
+# --recode: Output a filtered VCF file with the specified conditions
+# --recode-INFO-all: Retain all INFO fields in the recoded file
+# --out: Specify the output file name for the filtered VCF
+
+### Download ErrorCount.sh Script, Make it Executable, and Run to Check Potential Genotyping Errors ###
+curl -L -O https://github.com/jpuritz/dDocent/raw/master/scripts/ErrorCount.sh  # Download ErrorCount.sh
+chmod +x ErrorCount.sh                             # Make the script executable
+./ErrorCount.sh raw.g5mac3dp3.recode.vcf > errorcount  # Run the script and output results to errorcount
+
+# This script calculates potential genotyping errors due to low read depth.
+# It estimates the error range based on probabilities for observing alternative alleles.
+# The results summarize potential error rates for genotypes with low read depth.
+
+### Filter Individuals Based on Relatedness and Missingness ###
+vcftools --vcf raw.g5mac3dp3.recode.vcf --relatedness2  # Calculate relatedness between individuals
+# Retain individuals with a relatedness score less than 0.20 and remove those above this threshold.
+
+vcftools --vcf raw.g5mac3dp3.recode.vcf --missing-indv  # Check missingness for each individual
+# Identify individuals with high levels of missing data (e.g., more than 50%).
+
+# Generate a list of individuals with more than 50% missing data:
+mawk '$5 > 0.5' out.imiss | cut -f1 > lowDP.indv       # Filter individuals with >50% missing data
+
+# Remove individuals with high missingness from the dataset:
+vcftools --vcf raw.g5mac3dp3.recode.vcf --remove lowDP.indv \
+    --recode --recode-INFO-all --out raw.g5mac3dplm   # Output new VCF after removing low-quality individuals
+
+#### Main VCF Filtering with Comprehensive Parameters for genetic diversity, genetic divergence and population genetic structure ####
+vcftools --gzvcf /scratch/XXX.vcf.gz \
+    --max-missing 0.95 --maf 0.05 --mac 3 --minQ 30 --min-meanDP 5 \
+    --max-meanDP 50 --remove-indels --recode --recode-INFO-all --out DP5g90maf05q30
+
+# Parameters:
+# --max-missing 0.95: Keep variants called in at least 95% of individuals   ###### for the selection vcf we used 0.75
+# --maf 0.05: Minimum allele frequency of 5%
+# --mac 3: Minimum allele count of 3
+# --minQ 30: Minimum quality score of 30
+# --min-meanDP 5: Minimum average depth per SNP site of 5
+# --max-meanDP 50: Maximum average depth per SNP site of 50
+# --remove-indels: Exclude indels (insertions and deletions)
+# --recode: Output a filtered VCF file
+# --recode-INFO-all: Retain all INFO fields in the recoded file
+
+### Additional QC: Heterozygosity and Hardy-Weinberg Equilibrium Checks ###
+vcftools --vcf BDP5g95maf05q30.recode.vcf --het --out test_het      # Check observed heterozygosity
+vcftools --vcf DP5g95maf05q30.recode.vcf --hardy --out test_hwe    # Check Hardy-Weinberg equilibrium
+
+##### Filter SNPs Based on Mean Observed Heterozygosity > 0.6 #####
+python SnpsHE.py   # Run custom Python script to identify SNPs with high heterozygosity (potential errors)
+
+###################################################################################################
+# SECTION: Custom script: SnpsHE.py (excess heterozygosity filtering)
+# Purpose:
+#   Parse VCFtools HWE output to identify SNPs with high observed heterozygosity (>60%)
+#   and write their CHR/POS positions for downstream removal.
+# Inputs:
+#   - VCFtools Hardy–Weinberg output file (test_hwe.hwe).
+# Outputs:
+#   - Text file listing SNP positions with high heterozygosity (SNPShighPropHE.txt).
+# Key tools:
+#   - Python (standard library)
+###################################################################################################
+
+######################################################SnpsHE.py
+#!/usr/bin/env python
+# coding: utf-8
+
+# read HWE.txt file in read mode
+with open("test_hwe.hwe", "r") as f:
+    # add chr and pos to results for entry whose obs het > 60
+    results = []
+    # iterate over each line except first header line
+    for line in f.readlines()[1:]:
+        # extract chr, pos and obs entry
+        Chr, pos, obs = line.strip().split("\t")[:3]
+        # extract obs het from obs
+        x1, x2, x3 = list(map(int, obs.strip().split("/")))
+        het_pcent = (x2*100)/(x1+x2+x3)
+        
+        # check if obs het percentage > 60
+        if het_pcent > 60:
+            # write it into results list
+            entry = Chr + "\t" + pos
+            results.append(entry)
+
+# create a file output.txt and write results into it
+with open("SNPShighPropHE.txt", "w") as f:
+    # write header CHR and POS
+    f.write("CHR\tPOS\n")
+    # write each entry of the results list
+    for entry in results:
+        f.write(entry + "\n")
+##################################################################
+
+# Remove SNPs with high heterozygosity (>0.6):
+grep -Fwvf SNPShighPropHE.txt BDP5g95maf05q30.recode.vcf > filteredHet.vcf
+bgzip -c filteredHet.vcf > filteredHet.vcf.gz       # Compress filtered VCF
+tabix -p vcf DP5g95maf05q30filteredHe.vcf.gz                       # Index the filtered VCF file
+
+### Linkage Pruning ##############we did not do this for the selection vcf file
+
+# Step 1: Linkage pruning with plink2
+plink2 --vcf DP5g95maf05q30filteredHe.vcf \             # Input VCF file
+    --double-id \                                         # Assign identical sample IDs to Family ID and Individual ID
+    --allow-extra-chr \                                   # Allow analysis of non-standard chromosome names
+    --set-missing-var-ids @:#\$r:\$a \                    # Set unique IDs for any SNPs with missing IDs (using position and alleles)
+    --indep-pairwise 50 5 0.5 \                           # Linkage pruning parameters:
+                                                         # - 50 SNP window
+                                                         # - 5 SNP slide
+                                                         # - Maximum correlation (R^2) threshold of 0.5
+    --out XXX                                           # Output prefix for pruned SNPs
+
+# Explanation of --indep-pairwise 50 5 0.5:
+# This removes all SNPs with an R^2 (pairwise correlation) above 0.5 in a 50-SNP window, sliding forward by 5 SNPs each time.
+
+####### Remove Pruned SNPs#######
+
+plink2 --vcf DP5g95maf05q30filteredHe.vcf \            # Input VCF file for LD-pruned data
+    --double-id \                                         # Set double ID for sample consistency
+    --allow-extra-chr \                                   # Allow non-standard chromosomes
+    --set-missing-var-ids @:#\$r:\$a \                    # Generate unique SNP IDs where needed
+    --extract XXX.prune.in \                            # Only keep SNPs retained after pruning (from .prune.in file)
+    --make-bed \                                          # Convert to binary PLINK format (BED)
+    --pca \                                               # Calculate PCA for population structure
+    --out XXXadm                                        # Output prefix for the binary file and PCA results
+
+##### Convert Binary PLINK to VCF Format #####
+
+plink2 --bfile XXXadm \                                 # Input binary PLINK file
+    --recode vcf \                                        # Recode output to VCF format
+    --double-id \                                         # Set double ID format
+    --allow-extra-chr \                                   # Allow non-standard chromosomes
+    --set-missing-var-ids @:#\$r:\$a \                    # Generate unique IDs for missing SNPs
+    --out DP5g95maf05q30filteredHeLDpruned             # Output VCF file after linkage pruning
+
+###################################################################################################
+# SECTION: Population genetic analyses: genetic diversity
+# Purpose:
+#   Compute diversity metrics (e.g., heterozygosity) by population using R.
+# Inputs:
+#   - Filtered VCF suitable for population genetics analyses.
+#   - Population assignment file (Pop.txt).
+# Outputs:
+#   - Tables/objects with heterozygosity and related diversity summaries.
+# Key tools:
+#   - R: vcfR, adegenet, hierfstat, dartR
+###################################################################################################
+
+###################genetic diversity using dartR
+R
+###### Load Required Libraries ######
+library("vcfR")       # For reading VCF files into R
+library("adegenet")   # Provides genetic analysis tools and data structures
+library("hierfstat")  # For population genetic statistics
+library("dartR")      # Specialized tools for SNP data analysis and heterozygosity reports
+
+###### Load VCF Data ######
+vcf <- read.vcfR("DP5g95maf05q30filteredHeLDpruned.vcf")     # Read compressed VCF file containing SNP data
+
+###### Convert VCF Data to genlight Object ######
+gl <- vcfR2genlight(vcf)                  # Convert VCF to genlight format, optimized for population genetics in `dartR` and `adegenet`
+
+###### Load Population Data and Assign Populations ######
+pop.data <- read.table("Pop.txt", sep = "\t", header = TRUE)  # Read population data table
+pop.data$pop <- as.factor(pop.data$pop)   # Convert population data to factor for grouping
+ploidy(gl) <- 2                           # Set ploidy level to 2 (for diploid data)
+pop(gl) <- pop.data$pop                   # Assign population labels to genlight object
+
+###### Check Data and Report Heterozygosity ######
+gl                                        # Display summary of the genlight object
+glx <- gl.compliance.check(gl)            # Check data for compliance with dartR requirements (e.g., missing data)
+
+###### Report Expected Heterozygosity by Population ######
+df <- gl.report.heterozygosity(glx, method = "pop", plot.out = FALSE)  
+# Calculate expected heterozygosity for each population in `glx`
+# - method = "pop": Calculate heterozygosity by population
+# - plot.out = FALSE: Suppress automatic plotting of results
+
+
+###################################################################################################
+# SECTION: Population genetic analyses: genetic divergence (FST)
+# Purpose:
+#   Estimate population differentiation (FST) with bootstrap confidence intervals.
+# Inputs:
+#   - Filtered VCF suitable for population genetics analyses.
+#   - Population assignments (vector or file).
+# Outputs:
+#   - CSV outputs for FST values, p-values, bootstrap replicates.
+# Key tools:
+#   - R: vcfR, StAMPP
+###################################################################################################
+
+#####################genetic divergence using stampp
+
+R
+###### Load Required Libraries ######
+library(vcfR)      # For reading and processing VCF files in R
+library(StAMPP)    # Provides tools for population differentiation and genetic distance analysis
+
+###### Read and Convert VCF File to genlight Object ######
+vcf <- read.vcfR("DP5g95maf05q30filteredHeLDpruned.vcf")   # Load VCF file containing SNP data
+x <- vcfR2genlight(vcf)                   # Convert VCF data to a genlight object for further processing
+
+###### Prepare Population Names ######
+# Convert the genlight object to a matrix format compatible with StAMPP
+x2 <- as.matrix(x)                        # Convert genlight to matrix format
+sample <- row.names(x2)                   # Extract sample names from matrix rows
+
+# Specify population names manually as a vector, matching the number of samples in x2
+pop.names <- c("1", "1", "1", "1", "2", "2", "2", "2", "3", "3", "3", "3",...,...)
+
+###### Convert Allele Counts to Frequencies and Prepare Data for StAMPP ######
+ploidy <- ploidy(x)                       # Extract ploidy information from genlight object
+x2 <- x2 * (1/ploidy)                     # Convert allele counts to frequencies by dividing by ploidy
+x2[is.na(x2)] <- NaN                      # Replace NAs with NaN for StAMPP compatibility
+
+# Create a format identifier for StAMPP
+format <- rep("freq", length(sample))     # Specify "freq" format for allele frequency data
+
+# Combine sample, population names, ploidy, format, and frequency data into a single data frame
+x.stampp <- as.data.frame(cbind(sample, pop.names, ploidy, format, x2))
+
+# Convert to StAMPP format
+geno <- stamppConvert(x.stampp, 'r')      # Convert to StAMPP-compatible format for analysis
+
+###### Calculate Fst and Bootstrap Confidence Intervals ######
+fst <- stamppFst(geno, nboots = 100, percent = 95, nclusters = 1)
+
+# Save Fst analysis results
+write.csv(fst$Bootstraps, "Genetic_distances_bootstraps.csv")  # Bootstrap values
+write.csv(fst$Pvalues, "Genetic_distances_Pvalues.csv")        # P-values for Fst significance
+write.csv(fst$Fsts, "Genetic_distances_Fsts.csv")              # Fst values between populations
+
+
+###################################################################################################
+# SECTION: Population structure and PCA
+# Species: Dasypoda hirtipes (DH) and Halictus scabiosae (HS).
+# Run separately for each species using its own filtered, LD-pruned VCF.
+# Population metadata must contain Ind (VCF sample ID) and Pop (population).
+# Clustering is retained; ordination is PCA, not DAPC.
+
+R
+library(vcfR)
+library(adegenet)
+library(dartR)
+library(dplyr)
+library(ggplot2)
+library(grid)
+
+# Input: edit for HS and repeat in its own analysis directory.
+species <- "DH"
+vcf_file <- "DP5g95maf05q30filteredHeLDpruned.vcf"
+pop_file <- "PopFileDH.txt"  # Supply the corresponding HS metadata for HS.
+vcf <- read.vcfR(vcf_file)
+gl <- vcfR2genlight(vcf)
+pop.data <- read.table(pop_file, sep = "\t", header = TRUE,
+                       stringsAsFactors = FALSE)
+stopifnot(all(c("Ind", "Pop") %in% names(pop.data)),
+          !anyDuplicated(pop.data$Ind))
+# Match metadata BEFORE assigning populations to the genlight object.
+pop.data <- pop.data[match(indNames(gl), pop.data$Ind), , drop = FALSE]
+stopifnot(!anyNA(pop.data$Ind), !anyNA(pop.data$Pop),
+          all(indNames(gl) == pop.data$Ind))
+pop.data$pop <- factor(pop.data$Pop)
+ploidy(gl) <- 2
+pop(gl) <- pop.data$pop
+
+# Explore genetic clusters (interactive PC/K selection as in find.clusters).
+grp <- find.clusters(genlight_subset, max.n.clust = 13)
+# gl.pcoa applied to a genlight object carries out PCA.
+pc <- gl.pcoa(genlight_subset)
+pc_scores <- as.data.frame(pc$scores)
+stopifnot(nrow(pc_scores) == nInd(genlight_subset), ncol(pc_scores) >= 2)
+colnames(pc_scores)[1:2] <- c("PC1", "PC2")
+pc_scores$Ind <- indNames(genlight_subset)
+pc_scores$pop <- pop(genlight_subset)
+var_explained <- pc$eig / sum(pc$eig, na.rm = TRUE) * 100
+
+# Plot population centres and 95% ellipses where supported by sample size.
+pop_centers <- pc_scores %>% group_by(pop) %>%
+  summarise(PC1 = mean(PC1), PC2 = mean(PC2), .groups = "drop")
+ellipse_data <- pc_scores %>% group_by(pop) %>%
+  filter(n() >= 4, qr(cbind(1, PC1, PC2))$rank == 3) %>% ungroup()
+p <- ggplot(pc_scores, aes(PC1, PC2, colour = pop)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  stat_ellipse(data = ellipse_data, level = 0.95) +
+  geom_label(data = pop_centers, aes(label = pop), fill = "white",
+             fontface = "bold", size = 3, show.legend = FALSE) +
+  labs(x = sprintf("PC1 (%.1f%%)", var_explained[1]),
+       y = sprintf("PC2 (%.1f%%)", var_explained[2]), colour = "Population") +
+  theme_minimal(base_size = 12)
+print(p)
+write.csv(pc_scores, paste0(species, "_PCA_scores.csv"), row.names = FALSE)
+ggsave(paste0(species, "_PCA.pdf"), p, width = 7, height = 5)
+ggsave(paste0(species, "_PCA.png"), p, width = 7, height = 5, dpi = 300)
+###################################################################################################
+
+###################################################################################################
+# SECTION: Selection / local adaptation analyses (overview)
+# Purpose:
+#   Estimate allele frequencies by group, run genotype–environment association (LFMM),
+#   and rank candidate SNPs using Gradient Forest.
+# Inputs:
+#   - Imputed/filtered genotype data (VCF and/or tabular genotype matrix).
+#   - Group membership lists (keep files) and environmental predictors.
+# Outputs:
+#   - Allele-frequency tables, LFMM significant hits, GradientForest importance rankings.
+# Key tools:
+#   - VCFtools
+#   - PLINK2
+#   - R: lfmm, gradientForest
+#   - Python: merge_afreq.py
+###################################################################################################
+
+##################### for selection analyses
+
+##############calculate allele frequencies
+#!/bin/bash
+
+# Step 1: Subset VCF based on specific sample groups
+echo "Subsetting VCF based on sample groups..."
+for group in IW.txt ES.txt JK.txt TW.txt KZ.txt MS.txt MB.txt TU.txt RK.txt TS.txt MD.txt; do
+
+    vcftools --vcf AVNormImputedData.vcf \
+             --keep $group \
+             --recode \
+             --out $group
+
+    echo "Subset created for $group."
+done
+
+
+# Step 2: Analyze allele frequencies for each subset
+echo "Analyzing allele frequencies for each subset..."
+for group in  S.txt VE.txt SH.txt TU.txt EF.txt GA.txt JKI.txt M.txt F.txt B.txt; do
+    plink2 --vcf ${group}.recode.vcf \
+           --double-id \
+           --allow-extra-chr \
+           --set-all-var-ids @:#:\$r:\$a \
+           --freq \
+           --out $group
+    echo "Allele frequency analysis completed for $group."
+done
+echo "Allele frequency analysis for all groups completed."
+
+echo "Pipeline execution completed."
+
+### Step 3: Merge Allele Frequency Files ###
+python merge_afreq.py ./output.txt
+# Run `merge_afreq.py` to merge allele frequency results for each population into a single file
+###################################################################################################
+# SECTION: Custom script: merge_afreq.py (merge PLINK2 .afreq files)
+# Purpose:
+#   Merge multiple PLINK2 allele-frequency outputs into one wide table.
+#   Rows correspond to populations/groups; columns correspond to SNP IDs.
+# Inputs:
+#   - Directory containing *.afreq files (PLINK2 --freq output).
+# Outputs:
+#   - Merged allele-frequency table written to a user-specified output path.
+# Key tools:
+#   - Python: os, glob, argparse, csv, re
+###################################################################################################
+
+##############################merge_afreq.py
+#!/usr/bin/env python
+# coding: utf-8
+
+import os, glob, argparse, csv, re
+
+def read_header_index(filename):
+    with open(filename, "r", newline="") as f:
+        reader = csv.reader(f, delimiter="\t")
+        header = next(reader)
+    return {name: i for i, name in enumerate(header)}
+
+def get_ID(filename):
+    """
+    Build IDs as CHROM:POS:REF:ALT using header-based indexing.
+    Works whether POS is present or not; if POS missing, falls back to VCF ID.
+    """
+    idx = read_header_index(filename)
+    ids = ["Pop"]
+    with open(filename, "r", newline="") as f:
+        reader = csv.reader(f, delimiter="\t")
+        _ = next(reader)  # skip header
+        for row in reader:
+            if "POS" in idx:  # preferred path when POS is present
+                chrom = row[idx["#CHROM"]]
+                pos   = row[idx["POS"]]
+                ref   = row[idx["REF"]]
+                alt   = row[idx["ALT"]]
+                ids.append(f"{chrom}:{pos}:{ref}:{alt}")
+            else:
+                # Fallback if POS not in .afreq: use ID plus alleles if available
+                if "ID" in idx and row[idx["ID"]] != ".":
+                    ids.append(row[idx["ID"]])
+                else:
+                    chrom = row[idx["#CHROM"]]
+                    ref   = row[idx["REF"]]
+                    alt   = row[idx["ALT"]]
+                    ids.append(f"{chrom}:{ref}:{alt}")
+    return ids
+
+def pop_name_from_filename(filename, upper=False, drop_trailing_ED=False):
+    base = os.path.basename(filename)
+    stem = base[:-len(".afreq")] if base.lower().endswith(".afreq") else os.path.splitext(base)[0]
+    if upper: stem = stem.upper()
+    if drop_trailing_ED: stem = re.sub(r'ED$', '', stem, flags=re.IGNORECASE)
+    return stem
+
+def get_ALT_FREQS(filename, *, upper=False, drop_trailing_ED=False):
+    pop = pop_name_from_filename(filename, upper=upper, drop_trailing_ED=drop_trailing_ED)
+    idx = read_header_index(filename)
+    alt_freq_col = idx.get("ALT_FREQS")
+    if alt_freq_col is None:
+        raise ValueError(f"ALT_FREQS column not found in {filename}")
+    values = [pop]
+    with open(filename, "r", newline="") as f:
+        reader = csv.reader(f, delimiter="\t")
+        _ = next(reader)  # skip header
+        for row in reader:
+            values.append(row[alt_freq_col])
+    return values
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Merge .afreq files in a folder.")
+    parser.add_argument("dir_path", help="Path to the directory containing .afreq files.")
+    parser.add_argument("out_path", help="Output path for merged table.")
+    parser.add_argument("--upper", action="store_true", help="Uppercase population names.")
+    parser.add_argument("--drop-ed", action="store_true", help="Drop trailing 'ED' from pop names.")
+    args = parser.parse_args()
+
+    filenames = sorted(glob.glob(os.path.join(os.path.normpath(args.dir_path), "*.afreq")))
+    if not filenames:
+        raise SystemExit("No .afreq files found.")
+
+    ID_list = get_ID(filenames[0])
+    ALT_FREQS_list = [get_ALT_FREQS(fn, upper=args.upper, drop_trailing_ED=args.drop_ed) for fn in filenames]
+    ALT_FREQS_list.sort(key=lambda x: x[0].upper())
+
+    with open(args.out_path, "w", newline="") as out:
+        out.write("\t".join(ID_list) + "\n")
+        for row in ALT_FREQS_list:
+            out.write("\t".join(row) + "\n")
+######################################################
+####################LFMM
+#####lfmm permutations
+library(lfmm)
+library(data.table)
+# Load your genotype matrix
+frq <- fread("output.txt", header = TRUE, sep = "\t")
+gen <- as.matrix(frq[, 2:ncol(frq)])  # Assuming 1st column = ID
+# Load environment
+env <- read.table("lfmm2env.txt", sep = "\t", header = TRUE)
+pred <- env$urban
+
+# Set number of permutations
+n_perm <- 100
+all_perm_pvalues <- c()
+
+for (i in 1:n_perm) {
+  cat("Permutation:", i, "\n")
+  
+  # Shuffle the environmental variable
+  pred_perm <- sample(pred)
+
+  # Fit LFMM and test
+  model_perm <- lfmm_ridge(Y = gen, X = pred_perm, K = 1)
+  test_perm  <- lfmm_test(Y = gen, X = pred_perm, lfmm = model_perm, calibrate = "gif")
+  
+  # Collect all p-values
+  all_perm_pvalues <- c(all_perm_pvalues, test_perm$calibrated.pvalue)
+}
+threshold_empirical <- quantile(all_perm_pvalues, 0.001)  # 0.1th percentile
+print(threshold_empirical)
+# Run on real data again (if not already done)
+AF.lfmm <- lfmm_ridge(Y = gen, X = pred, K = 1)
+AF.pv   <- lfmm_test(Y = gen, X = pred, lfmm = AF.lfmm, calibrate = "gif")
+real_pvalues <- AF.pv$calibrated.pvalue
+
+# Apply empirical cutoff
+significant_lfmm <- which(real_pvalues < threshold_empirical)
+length(significant_lfmm)
+results <- data.frame(SNP = colnames(gen), pvalue = real_pvalues)
+results$significant <- results$pvalue < threshold_empirical
+write.csv(results, "lfmm_significant_hits.csv", row.names = FALSE)
+
+########gradient forest
+library(data.table)
+library(gradientForest)
+
+# --- 1. Load and prepare data ---
+env <- fread("env.txt", header = TRUE)
+bt  <- fread("genotypes.txt", header = TRUE)
+gen <- bt[, 2:558879]
+
+# Fix invalid SNP names (":" etc.)
+setnames(gen, make.names(colnames(gen)))
+
+# --- 2. Set parameters ---
+chunk_size <- 500
+ntree <- 500
+corr_thres <- 0.5
+maxLevel <- log2(0.368 * nrow(env) / 2)
+nchunks <- ceiling(ncol(gen) / chunk_size)
+
+# --- 3. Loop through chunks ---
+imp.list <- list()
+
+for (i in seq_len(nchunks)) {
+  cat("\n=== Processing chunk", i, "of", nchunks, "===\n")
+  
+  idx <- ((i - 1) * chunk_size + 1):min(i * chunk_size, ncol(gen))
+  gen.sub <- gen[, ..idx]
+  data.gf <- cbind(env, gen.sub)
+  
+  gf <- gradientForest(
+    data.gf,
+    predictor.vars = colnames(env),
+    response.vars  = colnames(gen.sub),
+    ntree = ntree,
+    maxLevel = maxLevel,
+    corr.threshold = corr_thres,
+    trace = FALSE
+  )
+  
+  # Extract importance matrix from this chunk
+  imp_matrix <- gf$imp.rsq
+  imp_dt <- as.data.table(t(imp_matrix))  # transpose: one row per SNP
+  setnames(imp_dt, "V1", colnames(env))   # rename column to environmental variable name
+  imp_dt[, SNP := rownames(imp_matrix)]
+  imp.list[[i]] <- imp_dt
+}
+
+# --- 4. Combine all importance tables ---
+imp_total <- rbindlist(imp.list, fill = TRUE)
+
+# If you have one environmental variable:
+env_name <- colnames(env)[1]
+importance_scores <- imp_total[[env_name]]
+names(importance_scores) <- imp_total$SNP
+
+# --- 5. Sort and extract top 1% ---
+sorted_scores <- sort(importance_scores, decreasing = TRUE)
+top_1_percent <- sorted_scores[1:round(length(sorted_scores) * 0.01)]
+
+# --- 6. Save results ---
+write.table(
+  top_1_percent,
+  file = "top_snps_to_extract.txt",
+  quote = FALSE,
+  row.names = TRUE,
+  col.names = FALSE
+)
+
+# --- 7. (Optional) Save full importance ranking ---
+write.table(
+  sorted_scores,
+  file = "all_snp_importance_ranked.txt",
+  quote = FALSE,
+  row.names = TRUE,
+  col.names = FALSE
+)
+
+cat("\n✅ GradientForest analysis complete. Top 1% SNPs saved to 'top_snps_to_extract.txt'.\n")
+
+
+##############################
+#
+###################################################################################################
+# SECTION: Selective sweeps (nSL) and integration with GEA candidates
+# Purpose:
+#   Detect selection signals using nSL, normalize results, define outlier regions,
+#   extend regions, and intersect sweep regions with candidate SNP sets.
+# Inputs:
+#   - Filtered VCF for sweep analysis (bgzipped + indexed).
+#   - nSL outputs per chromosome/contig.
+#   - Candidate SNP list(s) from GEA / GradientForest / LFMM.
+# Outputs:
+#   - Outlier SNP tables, merged sweep BED regions (and extended regions),
+#   - overlap tables of SNPs falling within sweep regions.
+# Key tools:
+#   - bgzip
+#   - tabix
+#   - bcftools
+#   - awk/sed
+#   - R: GenomicRanges, dplyr
+###################################################################################################
+
+#  SELECTIVE SWEEPS
+#
+##########################
+
+# Step 1: Compress the VCF file using bgzip (block gzip format required for tabix)
+bgzip -c AV_DP5g75maf05I114filteredHe.recode.vcf > AV_DP5g75maf05I114filteredHe.recode.vcf.gz
+
+# Step 2: Index the compressed VCF with tabix for region-based access
+tabix -p vcf AV_DP5g75maf05I114filteredHe.recode.vcf.gz
+
+# Step 3: Create a BED-like region file for contigs with multiple SNPs
+# - Output format: CHROM  START  END
+# - Use large coordinate range to include the entire contig
+bcftools query -f '%CHROM\n' AV_DP5g75maf05I114filteredHe.recode.vcf.gz | \
+    sort | uniq -c | awk '$1>1 {print $2 "\t0\t999999999"}' > keep_regions.txt
+
+# Step 4: Filter the VCF to keep only the contigs listed in keep_regions.txt
+# -R: specify regions to include
+# -Oz: output in bgzipped VCF format
+# -o: specify output file name
+bcftools view -R keep_regions.txt AV_DP5g75maf05I114filteredHe.recode.vcf.gz -Oz -o AV_filtered_scaffolds.vcf.gz
+
+# Step 5: Index the filtered VCF for downstream tools
+tabix -p vcf AV_filtered_scaffolds.vcf.gz
+
+bcftools query -f '%CHROM\n' AFNormImputedData.vcf.gz | sort | uniq > chrom_list.txt
+
+run_nsl_by_chr.sh
+
+for f in *_nsl.nsl.out; do
+  chr=$(echo "$f" | sed 's/_nsl\.nsl\.out//')
+  echo "Fixing $f (CHR = $chr)"
+  awk -v chr="$chr" '{$1=chr; print}' OFS="\t" "$f" > tmp && mv -f tmp "$f"
+done
+
+
+cat *_nsl.nsl.out > allchr_nsl.out
+norm --nsl --bins 100 --files allchr_nsl.out
+awk '{if($7=="-nan" || $7=="nan") c++} END{print "NaN SNPs:", c}' allchr_nsl.out.100bins.norm
+
+########then in r################
+# ==============================================================
+# nSL OUTLIER ANALYSIS PIPELINE  — DIRECT INPUT VERSION
+# ==============================================================
+# Input file: allchr_nsl.out.100bins.norm
+# Columns: CHR POS FREQ EHH_A EHH_D nSL_raw nSL_norm BIN
+# ==============================================================
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(ggplot2)
+  library(GenomicRanges)
+})
+
+# 1️⃣ Read normalized nSL results
+nsl <- read.table("allchr_nsl.out.100bins.norm", header=FALSE)
+
+# Assign column names
+colnames(nsl) <- c("CHR", "POS", "FREQ", "EHH_A", "EHH_D", "nSL_raw", "nSL_norm", "BIN")
+
+cat("✅ Loaded", nrow(nsl), "SNPs from allchr_nsl.out.100bins.norm\n")
+
+# ==============================================================
+# Outlier detection criteria
+# ==============================================================
+
+# (a) Fixed |nSL| >= 2
+out_fixed <- nsl %>% filter(abs(nSL_norm) >= 2)
+
+cat("  • |nSL| ≥ 2 (fixed)\n")
+
+# ==============================================================
+# Merge nearby outlier SNPs into genomic regions
+# ==============================================================
+
+toGR <- function(df) GRanges(seqnames=df$CHR, ranges=IRanges(start=df$POS, end=df$POS))
+
+gr_fixed <- if (nrow(out_fixed) > 0) reduce(toGR(out_fixed), min.gapwidth=50000) else GRanges()
+gr_top1  <- if (nrow(out_top1)  > 0) reduce(toGR(out_top1),  min.gapwidth=50000) else GRanges()
+gr_mad   <- if (nrow(out_mad)   > 0) reduce(toGR(out_mad),   min.gapwidth=50000) else GRanges()
+
+# ==============================================================
+# Write output tables
+# ==============================================================
+
+write.table(out_fixed, "outliers_fixed_abs2.tsv", sep="\t", quote=FALSE, row.names=FALSE, col.names=TRUE)
+
+# BED outputs (merged regions)
+write.table(as.data.frame(gr_fixed)[,1:3], "outlier_regions_fixed_abs2.bed", sep="\t", quote=FALSE, row.names=FALSE, col.names=FALSE)
+
+cat("✅ Outlier tables and BED files written.\n")
+
+library(GenomicRanges)
+
+# Load your SNP list
+snps <- read.table("LFMMGF_AF.txt", header=TRUE)
+gr_snps <- GRanges(seqnames=snps$CHR, ranges=IRanges(start=snps$POS, end=snps$POS))
+
+# Load your sweep regions (from nSL outlier pipeline)
+sweeps <- read.table("outlier_regions_fixed_abs2.bed", header = FALSE)
+colnames(sweeps) <- c("CHR", "START", "END")
+gr_sweeps <- GRanges(seqnames = sweeps$CHR,
+                     ranges = IRanges(start = sweeps$START, end = sweeps$END))
+
+# Extend ±10 kb
+gr_sweeps_ext <- resize(gr_sweeps, width = width(gr_sweeps) + 20000, fix = "center")
+
+# Or equivalently:
+# gr_sweeps_ext <- promoters(gr_sweeps, upstream = 10000, downstream = width(gr_sweeps) + 10000)
+
+# Save extended BED
+bed_ext <- data.frame(seqnames = seqnames(gr_sweeps_ext),
+                      start = start(gr_sweeps_ext),
+                      end = end(gr_sweeps_ext))
+write.table(bed_ext, "outlier_regions_abs2_10kb.bed",
+            sep = "\t", quote = FALSE, row.names = FALSE, col.names = FALSE)
+
+cat("✅ Extended sweeps written to outlier_regions_abs2_10kb.bed\n")
+
+
+hits <- findOverlaps(gr_snps, gr_sweeps_ext)
+
+# Extract overlapping SNPs
+snps_in_sweeps <- snps[queryHits(hits), ]
+write.table(snps_in_sweeps, "snps_in_sweeps.txt", sep="\t", quote=FALSE, row.names=FALSE)
+cat("Proportion of SNPs in sweeps:",
+    nrow(snps_in_sweeps), "/", nrow(snps), "=",
+    round(100 * nrow(snps_in_sweeps) / nrow(snps), 2), "%\n")
+	
+	
+##########################################################
+#
+###################################################################################################
+# SECTION: Intersection of LFMM, Gradient Forest and nSL outliers; Manhattan plots
+# Run independently for DH and HS using files from the same reference genome.
+# The triple intersection is at exact CHR:POS positions (not +/- 10 kb regions).
+# Inputs: LFMM baseline p-values, LFMM outliers, GF top 1% SNPs and fixed |nSL| >= 2 outliers.
+
+R
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(ggrepel)
+library(ggrastr)
+library(gridExtra)
+
+species <- "DH"  # Change to HS and run in the corresponding species directory.
+# Split SNP IDs of the form CHR:POS:REF:ALT; retain coordinates as the join key.
+data <- read.table("lfmm_significant_hits.txt", header = TRUE, sep = "\t") %>%
+  separate(SNP, into = c("CHR", "POS", NA, NA), sep = ":", convert = FALSE)
+outliers_lfmm <- read.table("lfmm_outlier_loci.txt", header = TRUE, sep = "\t") %>%
+  separate(SNP, into = c("CHR", "POS", NA, NA), sep = ":", convert = FALSE)
+outliers_GF <- read.table("gradientForest_top1_urban.txt", header = TRUE, sep = "\t") %>%
+  separate(snp, into = c("CHR", "POS", "REF", "ALT"), sep = ":", convert = FALSE)
+sweeps_snps <- read.table("outliers_fixed_abs2.tsv", header = TRUE, sep = "\t")
+
+# Harmonise coordinate types and verify that each row represents a unique SNP.
+# This assumes biallelic SNPs and unique coordinates in each input.
+prepare_coords <- function(x) {
+  x <- mutate(x, CHR = as.character(CHR), POS = as.numeric(as.character(POS)),
+              MergedColumn = paste(CHR, POS, sep = "_"))
+  stopifnot(!anyNA(x$CHR), !anyNA(x$POS), all(x$POS > 0),
+            !anyDuplicated(x$MergedColumn))
+  x
+}
+data <- prepare_coords(data)
+outliers_lfmm <- prepare_coords(outliers_lfmm)
+outliers_GF <- prepare_coords(outliers_GF)
+sweeps_snps <- prepare_coords(sweeps_snps)
+stopifnot(is.numeric(data$pvalue), all(is.finite(data$pvalue)),
+          all(data$pvalue >= 0 & data$pvalue <= 1))
+
+# Identify shared and method-specific GEA candidates.
+common_outliers <- inner_join(outliers_lfmm, outliers_GF,
+                              by = c("CHR", "POS", "MergedColumn"))
+unique_lfmm <- setdiff(outliers_lfmm$MergedColumn, outliers_GF$MergedColumn)
+unique_GF <- setdiff(outliers_GF$MergedColumn, outliers_lfmm$MergedColumn)
+write.table(outliers_lfmm, "lmm.txt", sep = "\t", row.names = FALSE, quote = FALSE)
+write.table(outliers_GF, "GF.txt", sep = "\t", row.names = FALSE, quote = FALSE)
+write.table(common_outliers, "common.txt", sep = "\t", row.names = FALSE, quote = FALSE)
+
+# Flag the shared GEA candidates and exact sweep SNPs in the LFMM baseline.
+don <- data %>% mutate(
+  outlier_flag = ifelse(MergedColumn %in% common_outliers$MergedColumn, "YES", "NO"),
+  in_sweep = MergedColumn %in% sweeps_snps$MergedColumn,
+  logp = -log10(pmax(pvalue, .Machine$double.xmin)))
+common_rows <- filter(don, outlier_flag == "YES")
+write.table(common_rows, "Common_OutliersLFMMpermGF1percent.txt", sep = "\t",
+            row.names = FALSE, quote = FALSE)
+triple <- filter(don, outlier_flag == "YES", in_sweep)
+write.table(triple, "SNPs_LFMM_GF_Sweep_common.txt", sep = "\t",
+            row.names = FALSE, quote = FALSE)
+message("LFMM intersect GF: ", nrow(common_outliers),
+        "; represented in baseline: ", nrow(common_rows),
+        "; exact triple intersection in baseline: ", nrow(triple))
+if (nrow(common_rows) != nrow(common_outliers))
+  warning("Some shared candidates are absent from the LFMM baseline file.")
+
+# Function to calculate cumulative coordinates and plot a chosen set of contigs.
+# All candidates are exported above; chromosome filtering below affects plots only.
+make_manhattan <- function(don, chr_order, prefix, selected = FALSE) {
+  chr_order <- intersect(chr_order, unique(don$CHR))
+  stopifnot(length(chr_order) > 0)
+  don_plot <- don %>% filter(CHR %in% chr_order) %>%
+    mutate(CHR = factor(CHR, levels = chr_order))
+  chr_offsets <- don_plot %>% group_by(CHR) %>%
+    summarise(chr_len = max(POS), .groups = "drop") %>% arrange(CHR) %>%
+    mutate(offset = lag(cumsum(chr_len), default = 0))
+  don_plot <- don_plot %>% left_join(select(chr_offsets, CHR, offset), by = "CHR") %>%
+    mutate(BPcum = POS + offset) %>% arrange(CHR, POS)
+  plot_hits <- don_plot %>% filter(in_sweep, outlier_flag == "YES") %>%
+    arrange(BPcum) %>% mutate(label_num = row_number())
+  axisdf <- don_plot %>% group_by(CHR) %>%
+    summarise(center = (min(BPcum) + max(BPcum))/2, .groups = "drop")
+  chr_colors <- setNames(rep(c("grey60", if (selected) "#ee1346e5" else "#1b9e77"),
+                             length.out = length(chr_order)), chr_order)
+  if ("CEWMFZ010000005.1" %in% chr_order)
+    chr_colors["CEWMFZ010000005.1"] <- "grey60"
+  p <- ggplot(don_plot, aes(BPcum, logp)) +
+    geom_point_rast(aes(colour = CHR), alpha = 0.6, size = 1.2, raster.dpi = 300) +
+    scale_colour_manual(values = chr_colors) +
+    geom_point(data = filter(don_plot, outlier_flag == "YES"),
+               colour = if (selected) "#0072B2E5" else "red", size = 1.8) +
+    geom_point(data = plot_hits, colour = "black", size = 2.4) +
+    geom_text_repel(data = plot_hits, aes(label = label_num), size = 4,
+                    box.padding = 0.25, point.padding = 0.15, max.overlaps = Inf,
+                    segment.color = "grey50", seed = 123) +
+    scale_x_continuous(breaks = axisdf$center, labels = as.character(axisdf$CHR)) +
+    labs(x = if (selected) "Chromosome" else "Contig", y = "-log10(p-value)") +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "none", panel.grid = element_blank(),
+          axis.text.x = element_blank(), axis.ticks.x = element_blank())
+  # The selected DH figure uses the original 0-40 display range.
+  # This is visual clipping only; no candidates are removed from the exported key.
+  if (selected) p <- p + scale_y_continuous(breaks = seq(0,40,10)) +
+    coord_cartesian(ylim = c(0,40))
+  print(p)
+  ggsave(paste0(prefix, ".png"), p, width = 9.2, height = 3, dpi = 300, bg = "white")
+  ggsave(paste0(prefix, ".pdf"), p, width = 9.2, height = 3, bg = "white")
+  key_df <- plot_hits %>% transmute(Number = label_num, Contig = as.character(CHR),
+                                    POS, SNP = paste0(CHR, ":", POS),
+                                    `-log10(p)` = round(logp, 3))
+  write.table(key_df, paste0(prefix, "_numbered_key.tsv"), sep = "\t",
+              quote = FALSE, row.names = FALSE)
+  if (nrow(key_df) > 0) {
+    pdf(paste0(prefix, "_numbered_key.pdf"), width = 8.27, height = 11.69)
+    for (i in seq(1, nrow(key_df), by = 30)) {
+      grid::grid.newpage()
+      gridExtra::grid.table(key_df[i:min(i+29, nrow(key_df)), ], rows = NULL)
+    }
+    dev.off()
+  }
+  invisible(p)
+}
+
+# Full-genome Manhattan plot.
+make_manhattan(don, sort(unique(don$CHR)), paste0(species, "_manhattan_all"))
+# Selected chromosomes in the supplied DH publication figure.
+if (species == "DH") {
+  chr_order <- c(sort(unique(don$CHR[grepl("^OZ", don$CHR)])), "CEWMFZ010000005.1")
+  make_manhattan(don, chr_order, "manhattan_all_OZ_plus_CEWMFZ_DH", selected = TRUE)
+}
+###################################################################################################
+
+###################################################################################################
+# SECTION: Gene Ontology enrichment of candidate genes (topGO)
+# Shared gene-to-GO map and candidate gene list supplied for DH/HS analysis.
+# Run in the directory containing these files. If testing each species separately,
+# change the candidate filename and output prefix; use the appropriate tested-gene universe.
+# The analysis uses Fisher's exact test with the elim algorithm and nodeSize = 5.
+
+R
+library(topGO)
+library(dplyr)
+library(ggplot2)
+geneID2GO <- readMappings("AMgrouped_output.map.txt")
+geneNames <- names(geneID2GO)
+ids <- unique(trimws(readLines("DHHSoutliergenesLMMGF.txt")))
+ids <- ids[nzchar(ids)]
+geneList <- factor(as.integer(geneNames %in% ids), levels = c(0, 1))
+names(geneList) <- geneNames
+missing_genes <- setdiff(ids, geneNames)
+print(missing_genes)
+writeLines(missing_genes, "DHHS_unmapped_candidate_genes.txt")
+stopifnot(any(geneList == "1"), any(geneList == "0"))
+
+# Biological process (BP); repeat for MF and CC as needed.
+ontology <- "BP"
+GOdata <- new("topGOdata", description = paste("GO analysis DHHS", ontology),
+              ontology = ontology, allGenes = geneList, annot = annFUN.gene2GO,
+              nodeSize = 5, gene2GO = geneID2GO)
+resultFisher <- runTest(GOdata, algorithm = "elim", statistic = "fisher")
+resultTable <- GenTable(GOdata, elimFisher = resultFisher,
+                        orderBy = "elimFisher",
+                        topNodes = min(100L, length(score(resultFisher))), numChar = 1000)
+# Preserve numeric p-values rather than rounded GenTable strings for downstream filtering.
+resultTable$elimFisher_numeric <- unname(score(resultFisher)[resultTable$GO.ID])
+write.csv(resultTable, paste0("DHHS_LMMGF_", ontology, ".csv"), row.names = FALSE)
+print(resultTable)
+
+# Recreate the plot data directly from enrichment results, avoiding an undefined Dataset.
+# Nominal p < 0.05 used here for visualization only; confirm the manuscript's term criterion.
+Dataset <- resultTable %>%
+  mutate(Enrichment = Significant / Expected, Function = ontology) %>%
+  filter(elimFisher_numeric < 0.05, is.finite(Enrichment)) %>%
+  arrange(elimFisher_numeric) %>% slice_head(n = 20)
+if (nrow(Dataset) > 0) {
+  p <- ggplot(Dataset, aes(reorder(Term, Enrichment), Enrichment, fill = Function)) +
+    geom_col(position = position_dodge(width = 0.8)) +
+    coord_flip() + facet_wrap(~Function, scales = "free_y", ncol = 1) +
+    labs(x = NULL, y = "Fold enrichment") + theme_minimal(base_size = 10)
+  print(p)
+  ggsave(paste0("DHHS_enrichment_", ontology, ".pdf"), p, width = 7, height = 4.5)
+}
+###################################################################################################
+
+###################################################################################################
+# SECTION: Functional convergence between DH and HS
+# Wang similarity, best-match average (BMA), permutation of GO term lists
+# within the shared annotation universe. The two supplied lists are preserved.
+# Verify which list corresponds to DH and which to HS before reporting species-specific counts.
+# A term-level null is not a gene-level enrichment permutation.
+
+R
+## ---- 0) Packages ----
+suppressPackageStartupMessages({
+  library(topGO)         # readMappings
+  library(GOSemSim)      # mgoSim, godata
+  library(GO.db)         # GO graph + GOTERM
+  library(AnnotationDbi) # Ontology()
+})
+
+## ---- 1) Helper functions ----
+
+# Read topGO mapping file: gene -> GO terms
+read_go_map <- function(map_path) {
+  m <- readMappings(file = map_path)
+  m <- lapply(m, as.character)
+  m
+}
+
+# Extract all unique GO terms from gene2GO list
+all_go_terms <- function(gene2go) {
+  x <- unique(unlist(gene2go, use.names = FALSE))
+  x <- x[!is.na(x)]
+  x <- trimws(x)
+  x <- x[nzchar(x)]
+  unique(x)
+}
+
+# Filter GO terms to those present in GO.db and optionally a given ontology
+filter_go_terms <- function(go_vec, ont = c("BP", "MF", "CC", "ALL")) {
+  ont <- match.arg(ont)
+  
+  go_vec <- unique(go_vec)
+  go_vec <- go_vec[!is.na(go_vec)]
+  go_vec <- trimws(go_vec)
+  go_vec <- go_vec[nzchar(go_vec)]
+  
+  # Keep only valid GO IDs present in GO.db
+  go_vec <- go_vec[go_vec %in% keys(GO.db, keytype = "GOID")]
+  
+  # Filter by ontology if requested
+  if (ont != "ALL") {
+    keep <- vapply(go_vec, function(id) {
+      term <- GOTERM[[id]]
+      if (is.null(term)) return(FALSE)
+      Ontology(term) == ont
+    }, logical(1))
+    go_vec <- go_vec[keep]
+  }
+  unique(go_vec)
+}
+
+# Two-species semantic convergence using ONE shared universe derived from ONE .map file
+two_species_semantic_convergence_one_map <- function(
+    GO_A, GO_B,
+    GO_universe_all,           # vector of all GO IDs from the .map file
+    nperm = 10000, seed = 123,
+    min_terms = 2,
+    min_universe = 20,         # a bit clearer than min_terms*10; tweak if needed
+    verbose = TRUE
+) {
+  onts <- c("BP", "MF", "CC")
+  
+  obs_list <- list()
+  perm_list <- list()
+  meta <- data.frame(ontology = character(), nA = integer(), nB = integer(), universe = integer())
+  
+  for (ont in onts) {
+    U_ont <- filter_go_terms(GO_universe_all, ont = ont)
+    A_ont <- intersect(filter_go_terms(GO_A, ont = ont), U_ont)
+    B_ont <- intersect(filter_go_terms(GO_B, ont = ont), U_ont)
+    
+    meta <- rbind(meta, data.frame(
+      ontology = ont,
+      nA = length(A_ont),
+      nB = length(B_ont),
+      universe = length(U_ont)
+    ))
+    
+    if (length(A_ont) < min_terms || length(B_ont) < min_terms || length(U_ont) < min_universe) {
+      if (verbose) message(sprintf("Skipping %s (nA=%d, nB=%d, |U|=%d)", ont, length(A_ont), length(B_ont), length(U_ont)))
+      next
+    }
+    
+    godata_obj <- godata(ont = ont, computeIC = FALSE)
+    
+    # Observed similarity
+    obs <- mgoSim(A_ont, B_ont, semData = godata_obj, measure = "Wang", combine = "BMA")
+    
+    # Permutation distribution
+    set.seed(seed)
+    perm <- numeric(nperm)
+    for (i in seq_len(nperm)) {
+      randA <- sample(U_ont, size = length(A_ont), replace = FALSE)
+      randB <- sample(U_ont, size = length(B_ont), replace = FALSE)
+      perm[i] <- mgoSim(randA, randB, semData = godata_obj, measure = "Wang", combine = "BMA")
+    }
+    
+    obs_list[[ont]] <- obs
+    perm_list[[ont]] <- perm
+  }
+  
+  if (length(obs_list) == 0) {
+    stop("No ontology had enough GO terms after filtering. Check your GO lists or the .map-derived universe.")
+  }
+  
+  obs_vec <- unlist(obs_list)
+  perm_mat <- do.call(cbind, perm_list)
+  
+  obs_combined <- mean(obs_vec)
+  perm_combined <- rowMeans(perm_mat)
+  p_combined <- mean(perm_combined >= obs_combined)
+  
+  p_by_ont <- vapply(names(obs_list), function(ont) {
+    mean(perm_list[[ont]] >= obs_list[[ont]])
+  }, numeric(1))
+  
+  list(
+    meta = meta,
+    used_ontologies = names(obs_list),
+    observed_by_ontology = obs_vec,
+    p_by_ontology = p_by_ont,
+    observed_combined = obs_combined,
+    p_combined = p_combined,
+    perm_combined = perm_combined,
+    perm_by_ontology = perm_list
+  )
+}
+
+## ============================================================
+## 2) INPUT FILE (ONE shared .map file)
+## ============================================================
+# Run in the directory containing the shared DH/HS GO mapping file.
+map_shared <- "AMgrouped_output.map.txt"   # <-- EDIT
+
+geneID2GO_shared <- read_go_map(map_shared)
+
+# Shared GO universe derived from the single .map file
+GO_universe_all <- all_go_terms(geneID2GO_shared)
+
+## ============================================================
+## 3) INPUT GO LISTS (two species)
+## ============================================================
+## Replace these with YOUR enriched GO IDs (strings "GO:xxxxxxx")
+
+GO_A_test <- c("GO:0007367",
+"GO:0048645",
+"GO:0008587",
+"GO:0060071",
+"GO:0007486",
+"GO:0032482",
+"GO:0007507",
+"GO:0035235",
+"GO:0007431",
+"GO:0006851",
+"GO:0035883",
+"GO:0007274",
+"GO:0035295",
+"GO:0050793",
+"GO:0045944",
+"GO:0048813",
+"GO:0007409",
+"GO:0022409",
+"GO:0051046",
+"GO:0031290",
+"GO:0019674",
+"GO:0016201",
+"GO:0035017",
+"GO:0061723",
+"GO:0007414",
+"GO:0018094",
+"GO:0048565",
+"GO:0055123",
+"GO:0090090",
+"GO:0032940",
+"GO:0007411",
+"GO:0140352",
+"GO:0003007",
+"GO:0008045",
+"GO:0045467",
+"GO:0000272",
+"GO:0005980",
+"GO:0009251",
+"GO:0030178",
+"GO:0010160",
+"GO:0008038",
+"GO:0060249",
+"GO:0097485",
+"GO:0008039",
+"GO:0008037",
+"GO:0048871",
+"GO:0007447",
+"GO:0044331",
+"GO:0018205",
+"GO:0030951",
+"GO:0022612",
+"GO:0007435",
+"GO:0060538",
+"GO:0016203",
+"GO:0007432",
+"GO:0016339",
+"GO:0018200",
+"GO:0050919",
+"GO:0007480",
+"GO:0009611",
+"GO:0060429",
+"GO:1901875",
+"GO:0008103",
+"GO:0048260",
+"GO:1903322",
+"GO:0007478",
+"GO:0048859",
+"GO:0007166",
+"GO:0035019",
+"GO:0035293",
+"GO:1903530",
+"GO:0035107",
+"GO:0003333",
+"GO:0030952",
+"GO:0001707",
+"GO:0007062",
+"GO:0042592",
+"GO:0048568",
+"GO:0009888",
+"GO:0048736",
+"GO:0007475",
+"GO:0048259",
+"GO:0007517",
+"GO:0048332",
+"GO:1902475",
+"GO:0009886",
+"GO:0040011",
+"GO:0060070",
+"GO:0030111",
+"GO:0006935",
+"GO:0010669",
+"GO:0007469",
+"GO:0017147",
+"GO:0030165",
+"GO:0004970",
+"GO:0070739",
+"GO:0008307",
+"GO:0005509",
+"GO:0001228",
+"GO:0001968",
+"GO:0046982",
+"GO:0043236",
+"GO:0070735",
+"GO:0070006",
+"GO:0031489",
+"GO:0019904",
+"GO:0000976",
+"GO:0001067",
+"GO:0017022",
+"GO:0001094",
+"GO:0000977",
+"GO:0001223",
+"GO:0035591",
+"GO:0003690",
+"GO:0008013",
+"GO:0008170",
+"GO:0000978",
+"GO:0042169",
+"GO:0051861",
+"GO:0017025",
+"GO:1990837",
+"GO:0008276",
+"GO:0005516",
+"GO:0008168",
+"GO:0004177",
+"GO:0003774",
+"GO:0000987",
+"GO:0004252",
+"GO:0008235",
+"GO:0008757",
+"GO:0003779",
+"GO:0016741",
+"GO:0030695",
+"GO:0060589",
+"GO:0016278",
+"GO:0016279",
+"GO:0001221",
+"GO:0035579",
+"GO:0016234",
+"GO:0031527",
+"GO:0005886",
+"GO:0005856",
+"GO:0097060",
+"GO:0043005",
+"GO:0016010",
+"GO:0016363",
+"GO:0005929",
+"GO:0005576",
+"GO:0097431",
+"GO:0016324",
+"GO:0042383",
+"GO:0000794",
+"GO:0016235",
+"GO:0030424",
+"GO:0042734",
+"GO:0048786",
+"GO:0043235",
+"GO:0005615",
+"GO:0034399",
+"GO:0016459",
+"GO:0034705",
+"GO:0000407")  # Species A enriched GO terms (confirm A = DH)
+GO_B_test <- c("GO:0060269",
+               "GO:0007030",
+               "GO:0016201",
+               "GO:0061723",
+               "GO:0034260",
+               "GO:0007100",
+               "GO:0016043",
+               "GO:0007291",
+               "GO:0017148",
+               "GO:0031047",
+               "GO:0035272",
+               "GO:0007431",
+               "GO:0001894",
+               "GO:0065007",
+               "GO:0050794",
+               "GO:0051321",
+               "GO:0031175",
+               "GO:0007469",
+               "GO:0035096",
+               "GO:0120036",
+               "GO:0008045",
+               "GO:0035194",
+               "GO:0060249",
+               "GO:0030030",
+               "GO:0035069",
+               "GO:0007411",
+               "GO:0033036",
+               "GO:0048518",
+               "GO:0016334",
+               "GO:0016441",
+               "GO:0048667",
+               "GO:0097485",
+               "GO:0007548",
+               "GO:0048812",
+               "GO:0048858",
+               "GO:0120039",
+               "GO:0048814",
+               "GO:0000045",
+               "GO:0007166",
+               "GO:0000209",
+               "GO:0045931",
+               "GO:1905037",
+               "GO:0051222",
+               "GO:0120035",
+               "GO:0000902",
+               "GO:0031344",
+               "GO:0048813",
+               "GO:1904951",
+               "GO:0008104",
+               "GO:0050789",
+               "GO:0030277",
+               "GO:0007270",
+               "GO:0060071",
+               "GO:0051012",
+               "GO:0034497",
+               "GO:0010603",
+               "GO:0031646",
+               "GO:0007141",
+               "GO:0060729",
+               "GO:0050821",
+               "GO:0048732",
+               "GO:0005095",
+               "GO:0000900",
+               "GO:0017147",
+               "GO:0005509",
+               "GO:0004571",
+               "GO:0043005",
+               "GO:0030425",
+               "GO:0097447",
+               "GO:0030424",
+               "GO:0120025",
+               "GO:0000407",
+               "GO:0005794",
+               "GO:0042995",
+               "GO:0097060",
+               "GO:0120111",
+               "GO:0036477",
+               "GO:0150034",
+               "GO:0043235",
+               "GO:0000796",
+               "GO:0005662",
+               "GO:1990498",
+               "GO:0031083",
+               "GO:0036063",
+               "GO:0031254",
+               "GO:0045202",
+               "GO:0044297")  # Species B enriched GO terms (confirm B = HS)
+
+## ============================================================
+## 4) RUN TWO-SPECIES ANALYSIS
+## ============================================================
+
+res_A_B <- two_species_semantic_convergence_one_map(
+  GO_A = GO_A_test,
+  GO_B = GO_B_test,
+  GO_universe_all = GO_universe_all,
+  nperm = 100,  # As supplied; use the actual manuscript permutation count.
+  seed = 123,
+  min_terms = 2,
+  min_universe = 20,
+  verbose = TRUE
+)
+
+## Inspect results
+res_A_B$meta
+res_A_B$used_ontologies
+res_A_B$observed_by_ontology
+res_A_B$p_by_ontology
+res_A_B$observed_combined
+res_A_B$p_combined
+
+## Optional plot: combined permutation null
+hist(res_A_B$perm_combined, main = "DH vs HS (combined)", xlab = "Permuted Wang similarity (BMA)")
+abline(v = res_A_B$observed_combined, lwd = 2)
+
+# Archive numerical results and the permutation distributions.
+saveRDS(res_A_B, "DHHS_GO_semantic_convergence.rds")
+write.csv(res_A_B$meta, "DHHS_GO_semantic_metadata.csv", row.names = FALSE)
+###################################################################################################
+
